@@ -28,21 +28,40 @@
  *     not which cable we happen to be reading this control channel over —
  *     verify nothing changes when you flip it if tag reads don't show up.
  *
- * ---- ANTENNA MAPPING ----
- * Real gate detection needs to know which physical antenna saw the tag.
- * Configure this per reader via RFID_READERS (see .env.example) or the
- * simpler READER_* vars below. Today, with 1 antenna, map it to a single
- * fixed direction on one gate just to prove the pipeline works:
- *   READER_ANTENNA_MAP={"1":"OUT"}
- * When a 2nd antenna/reader for the same doorway arrives, add antenna "2"
- * (typically the OUT side) so direction comes from which antenna fired,
- * not a guess.
+ * ---- DIRECTION (IN / OUT) ----
+ * One antenna per door (current setup): direction comes from the file's
+ * last known location, not from the antenna. The first read of a tag at a
+ * door is one movement event; the file toggles between "behind this door"
+ * and "elsewhere". antennaMap is ignored in this mode, so the existing
+ * {"1":"IN"} values in RFID_READERS are fine.
+ *   SHELF_ROOM_DOOR: file in SHELF_ROOM -> OUT (IN_TRANSIT); else -> IN (SHELF_ROOM)
+ *   COURT_ROOM_DOOR: file in COURT_ROOM -> OUT (IN_TRANSIT); else -> IN (COURT_ROOM)
+ *
+ * Two or more antennas on one reader (antennaMap has 2+ entries): direction
+ * comes from which antenna fired, e.g. "antennaMap":{"1":"OUT","2":"IN"}.
+ *
+ * READER_EVENT_COOLDOWN_MS (default 10000) stops one pass from firing twice.
  */
 import { createSerialTransport, createTcpTransport } from './transport.js';
 import { buildCommand, createFrameParser, parseTagFrame, CID1, CID2 } from './protocol.js';
+import File from '../models/File.js';
+import { normalizeRfidTag } from '../utils/rfidHelper.js';
 
 const TAG = '[real-adapter]';
 const BATCH_WINDOW_MS = parseInt(process.env.READER_BATCH_WINDOW_MS, 10) || 1500;
+
+// After a tag triggers a movement at a reader, ignore that same tag at that
+// reader for this long, so a file hovering at the edge of the antenna's range
+// (read, gap, read) can't trigger two movements for one physical pass.
+const EVENT_COOLDOWN_MS = parseInt(process.env.READER_EVENT_COOLDOWN_MS, 10) || 10000;
+
+// The location a file sits in when it is "behind" each door. A read at a
+// door while the file is behind it means the file is LEAVING (OUT); a read
+// while it is anywhere else means it is ENTERING (IN).
+const GATE_HOME_LOCATION = {
+  SHELF_ROOM_DOOR: 'SHELF_ROOM',
+  COURT_ROOM_DOOR: 'COURT_ROOM',
+};
 
 function loadReaderConfigs() {
   // Multi-reader setups (once the 2nd door's hardware arrives) can be
@@ -169,20 +188,52 @@ function connectReader(cfg, onTagBatch) {
       transport.write(INVENTORY_CMD, () => {});
     }, 200);
 
-    // Check for tags that went out of range every 1 second
+    // Mark tags that went out of range as "not present" every second, so the
+    // NEXT time they are read it counts as a new pass. This no longer sends
+    // any movement event: leaving the antenna's range says nothing about
+    // which way the file travelled.
     if (presenceCheckTimer) clearInterval(presenceCheckTimer);
     presenceCheckTimer = setInterval(() => {
       const now = Date.now();
       for (const [epc, state] of activeTags.entries()) {
         if (state.isPresent && now - state.lastSeen > PRESENCE_TIMEOUT_MS) {
           state.isPresent = false;
-          console.log(`\n======================================================`);
-          console.log(`${label} 📤 Tag LEFT antenna range: ${epc} -> ${cfg.gateId}:OUT`);
-          console.log(`======================================================\n`);
-          triggerMovement(cfg.gateId, 'OUT', [epc]);
         }
       }
     }, 1000);
+  }
+
+  /**
+   * Decides IN or OUT for a tag that just entered this reader's range.
+   *
+   * Two-antenna doors (antennaMap has 2+ antennas): the antenna that saw the
+   * tag decides, e.g. {"1":"OUT","2":"IN"}.
+   *
+   * One-antenna doors (the current setup): a single antenna cannot see which
+   * way a file is travelling, so we use where the system last saw the file:
+   *   - file is currently behind this door  -> it is LEAVING  -> OUT
+   *   - file is anywhere else               -> it is ENTERING -> IN
+   * Shelf door: SHELF_ROOM -> OUT (becomes IN_TRANSIT), otherwise IN (SHELF_ROOM)
+   * Court door: COURT_ROOM -> OUT (becomes IN_TRANSIT), otherwise IN (COURT_ROOM)
+   */
+  async function resolveDirection(epc, ant) {
+    const antennaMap = cfg.antennaMap || {};
+    const mappedAntennas = Object.keys(antennaMap).length;
+
+    if (mappedAntennas > 1) {
+      const mapped = antennaMap[String(ant)];
+      if (mapped === 'IN' || mapped === 'OUT') return mapped;
+      console.warn(`${label} antenna ${ant} is not in antennaMap, falling back to file state`);
+    }
+
+    const homeLocation = GATE_HOME_LOCATION[cfg.gateId];
+    if (!homeLocation) return 'IN';
+
+    const file = await File.findOne({ rfidTag: normalizeRfidTag(epc) }).select('currentLocation');
+    // Unknown tag: direction doesn't matter, movementService files it under UnknownTag.
+    if (!file) return 'IN';
+
+    return file.currentLocation === homeLocation ? 'OUT' : 'IN';
   }
 
   function handleFrame(frame) {
@@ -193,15 +244,28 @@ function connectReader(cfg, onTagBatch) {
     const epc = tag.epc;
     const existing = activeTags.get(epc);
 
-    if (!existing || !existing.isPresent) {
-      activeTags.set(epc, { lastSeen: now, isPresent: true });
-      console.log(`\n======================================================`);
-      console.log(`${label} 📥 Tag ENTERED antenna range: ${epc} (ANT=${tag.ant}, RSSI=0x${tag.rssi.toString(16)}) -> ${cfg.gateId}:IN`);
-      console.log(`======================================================\n`);
-      triggerMovement(cfg.gateId, 'IN', [epc]);
-    } else {
+    if (existing && existing.isPresent) {
       existing.lastSeen = now;
+      return;
     }
+
+    // Same tag triggered a movement here very recently -> same physical pass.
+    if (existing && now - existing.lastEventAt < EVENT_COOLDOWN_MS) {
+      existing.lastSeen = now;
+      existing.isPresent = true;
+      return;
+    }
+
+    activeTags.set(epc, { lastSeen: now, isPresent: true, lastEventAt: now });
+
+    resolveDirection(epc, tag.ant)
+      .then((direction) => {
+        console.log(`\n======================================================`);
+        console.log(`${label} 🏷️  Tag detected: ${epc} (ANT=${tag.ant}, RSSI=0x${tag.rssi.toString(16)}) -> ${cfg.gateId}:${direction}`);
+        console.log(`======================================================\n`);
+        return triggerMovement(cfg.gateId, direction, [epc]);
+      })
+      .catch((err) => console.error(`${label} failed to resolve direction for ${epc}: ${err.message}`));
   }
 
   async function triggerMovement(gateId, direction, epcs) {

@@ -87,6 +87,7 @@ export default function MovementLog() {
                 <th>Time</th>
                 <th>RFID</th>
                 <th>File</th>
+                <th>Case ID</th>
                 <th>Gate</th>
                 <th>Movement</th>
                 <th>Device</th>
@@ -99,6 +100,7 @@ export default function MovementLog() {
                   <td>{new Date(m.timestamp).toLocaleString()}</td>
                   <td className="mono">{m.rfidTag}</td>
                   <td>{m.fileId}</td>
+                  <td>{m.caseId || '—'}</td>
                   <td>{m.gateId === 'COURT_ROOM_DOOR' ? 'Court Room' : 'Shelf Room'}</td>
                   <td>
                     <DirectionBadge direction={m.direction} />

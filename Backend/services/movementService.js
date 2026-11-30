@@ -72,6 +72,7 @@ export async function processMovementBatch(batch) {
       await MovementLog.create({
         rfidTag,
         fileId: file.fileId,
+        caseId: file.caseId,
         gateId,
         direction,
         timestamp,

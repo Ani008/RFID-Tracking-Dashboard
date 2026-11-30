@@ -7,6 +7,7 @@ const movementLogSchema = new Schema(
   {
     rfidTag: { type: String, required: true },
     fileId: { type: String, required: true },
+    caseId: { type: String },
     gateId: {
       type: String,
       enum: ['SHELF_ROOM_DOOR', 'COURT_ROOM_DOOR'],

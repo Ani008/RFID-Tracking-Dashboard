@@ -1,6 +1,7 @@
 import { processMovementBatch, resolveLocation } from '../services/movementService.js';
 import { emitMovement } from '../sockets/index.js';
 import MovementLog from '../models/MovementLog.js';
+import File from '../models/File.js';
 
 const VALID_GATES = ['SHELF_ROOM_DOOR', 'COURT_ROOM_DOOR'];
 const VALID_DIRECTIONS = ['IN', 'OUT'];
@@ -67,13 +68,28 @@ export async function listMovements(req, res, next) {
       if (to) filter.timestamp.$lte = new Date(to);
     }
 
-    const [items, total] = await Promise.all([
+    const [rawItems, total] = await Promise.all([
       MovementLog.find(filter)
         .sort({ timestamp: -1 })
         .skip((page - 1) * limit)
-        .limit(limit),
+        .limit(limit)
+        .lean(),
       MovementLog.countDocuments(filter),
     ]);
+
+    const missingFileIds = [...new Set(rawItems.filter((m) => !m.caseId).map((m) => m.fileId))];
+    const fileMap = new Map();
+    if (missingFileIds.length > 0) {
+      const files = await File.find({ fileId: { $in: missingFileIds } })
+        .select('fileId caseId')
+        .lean();
+      files.forEach((f) => fileMap.set(f.fileId, f.caseId));
+    }
+
+    const items = rawItems.map((m) => ({
+      ...m,
+      caseId: m.caseId || fileMap.get(m.fileId) || '—',
+    }));
 
     res.json({
       items,

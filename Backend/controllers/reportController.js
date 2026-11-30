@@ -563,11 +563,19 @@ export async function exportReportCsv(req, res, next) {
       if (gateId) filter.gateId = gateId;
       if (direction) filter.direction = direction;
 
-      const movements = await MovementLog.find(filter).sort({ timestamp: -1 }).limit(5000);
-      const headers = ['Timestamp', 'File ID', 'RFID Tag', 'Gate', 'Direction', 'Resulting Location', 'Device ID', 'Batch ID'];
+      const movements = await MovementLog.find(filter).sort({ timestamp: -1 }).limit(5000).lean();
+      const missingFileIds = [...new Set(movements.filter((m) => !m.caseId).map((m) => m.fileId))];
+      const fileMap = new Map();
+      if (missingFileIds.length > 0) {
+        const files = await File.find({ fileId: { $in: missingFileIds } }).select('fileId caseId').lean();
+        files.forEach((f) => fileMap.set(f.fileId, f.caseId));
+      }
+
+      const headers = ['Timestamp', 'File ID', 'Case ID', 'RFID Tag', 'Gate', 'Direction', 'Resulting Location', 'Device ID', 'Batch ID'];
       const rows = movements.map((m) => [
         new Date(m.timestamp).toISOString(),
         m.fileId,
+        m.caseId || fileMap.get(m.fileId) || '',
         m.rfidTag,
         m.gateId,
         m.direction,

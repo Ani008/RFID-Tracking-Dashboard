@@ -40,7 +40,7 @@
  * Two or more antennas on one reader (antennaMap has 2+ entries): direction
  * comes from which antenna fired, e.g. "antennaMap":{"1":"OUT","2":"IN"}.
  *
- * READER_EVENT_COOLDOWN_MS (default 0 = off) can be set to stop one pass firing twice.
+ * READER_EVENT_COOLDOWN_MS (default 10000) stops one pass from firing twice.
  */
 import { createSerialTransport, createTcpTransport } from './transport.js';
 import { buildCommand, createFrameParser, parseTagFrame, CID1, CID2 } from './protocol.js';
@@ -53,7 +53,7 @@ const BATCH_WINDOW_MS = parseInt(process.env.READER_BATCH_WINDOW_MS, 10) || 1500
 // After a tag triggers a movement at a reader, ignore that same tag at that
 // reader for this long, so a file hovering at the edge of the antenna's range
 // (read, gap, read) can't trigger two movements for one physical pass.
-const EVENT_COOLDOWN_MS = parseInt(process.env.READER_EVENT_COOLDOWN_MS, 10) || 0;
+const EVENT_COOLDOWN_MS = parseInt(process.env.READER_EVENT_COOLDOWN_MS, 10) || 10000;
 
 // The location a file sits in when it is "behind" each door. A read at a
 // door while the file is behind it means the file is LEAVING (OUT); a read
@@ -171,7 +171,7 @@ function connectReader(cfg, onTagBatch) {
 
   let inventoryTimer = null;
   let presenceCheckTimer = null;
-  const PRESENCE_TIMEOUT_MS = parseInt(process.env.READER_PRESENCE_TIMEOUT_MS, 10) || 3000;
+  const PRESENCE_TIMEOUT_MS = parseInt(process.env.READER_PRESENCE_TIMEOUT_MS, 10) || 5000;
   const activeTags = new Map(); // Map<epc, { lastSeen: number, isPresent: boolean }>
   const INVENTORY_CMD = buildCommand(CID1.READ_UII, CID2.NONE, Buffer.alloc(0));
 
@@ -250,7 +250,7 @@ function connectReader(cfg, onTagBatch) {
     }
 
     // Same tag triggered a movement here very recently -> same physical pass.
-    if (EVENT_COOLDOWN_MS > 0 && existing && now - existing.lastEventAt < EVENT_COOLDOWN_MS) {
+    if (existing && now - existing.lastEventAt < EVENT_COOLDOWN_MS) {
       existing.lastSeen = now;
       existing.isPresent = true;
       return;

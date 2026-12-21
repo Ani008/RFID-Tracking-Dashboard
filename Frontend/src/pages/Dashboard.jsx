@@ -26,6 +26,14 @@ function startOfTodayISO() {
   return d.toISOString();
 }
 
+function todayDateInput() {
+  const d = new Date();
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 function timeAgo(dateStr) {
   if (!dateStr) return '—';
   const diffMs = Date.now() - new Date(dateStr).getTime();
@@ -105,7 +113,7 @@ export default function Dashboard() {
 
   function handleSearchSubmit(e) {
     e.preventDefault();
-    navigate(`/files${search.trim() ? `?search=${encodeURIComponent(search.trim())}` : ''}`);
+    navigate(`/files${search.trim() ? `?q=${encodeURIComponent(search.trim())}` : ''}`);
   }
 
   const alerts = [
@@ -131,16 +139,47 @@ export default function Dashboard() {
       {error && <div className="dashboard-error">Couldn't reach the API: {error}</div>}
 
       <div className="summary-grid">
-        <SummaryCard icon={FolderOpen} label="Total Case Files" value={loading ? '—' : counts.total} tone="blue" />
-        <SummaryCard icon={Archive} label="In Shelf Room" value={loading ? '—' : counts.shelf} tone="green" />
-        <SummaryCard icon={Gavel} label="In Court Room" value={loading ? '—' : counts.court} tone="orange" />
-        <SummaryCard icon={Repeat} label="In Transit" value={loading ? '—' : counts.transit} tone="purple" />
-        <SummaryCard icon={Clock} label="Today's Movements" value={loading ? '—' : todayCount} tone="blue" />
+        <SummaryCard
+          icon={FolderOpen}
+          label="Total Case Files"
+          value={loading ? '—' : counts.total}
+          tone="blue"
+          onClick={() => navigate('/files')}
+        />
+        <SummaryCard
+          icon={Archive}
+          label="In Shelf Room"
+          value={loading ? '—' : counts.shelf}
+          tone="green"
+          onClick={() => navigate('/files?location=SHELF_ROOM')}
+        />
+        <SummaryCard
+          icon={Gavel}
+          label="In Court Room"
+          value={loading ? '—' : counts.court}
+          tone="orange"
+          onClick={() => navigate('/files?location=COURT_ROOM')}
+        />
+        <SummaryCard
+          icon={Repeat}
+          label="In Transit"
+          value={loading ? '—' : counts.transit}
+          tone="purple"
+          onClick={() => navigate('/files?location=IN_TRANSIT')}
+        />
+        <SummaryCard
+          icon={Clock}
+          label="Today's Movements"
+          value={loading ? '—' : todayCount}
+          tone="blue"
+          onClick={() => navigate(`/movements?from=${todayDateInput()}`)}
+        />
         <SummaryCard
           icon={AlertTriangle}
           label="Overdue in Court"
           value={loading ? '—' : overdueFiles.length}
           tone="red"
+          onClick={() => navigate('/court-room-status?overdue=true')}
         />
       </div>
 

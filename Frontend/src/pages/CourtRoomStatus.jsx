@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle } from 'lucide-react';
 import PageHeader from '../components/PageHeader.jsx';
 import { fetchCourtRoomFiles } from '../api/reports.js';
@@ -14,9 +15,11 @@ function durationSince(dateStr) {
 }
 
 export default function CourtRoomStatus() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const { lastMovement } = useConnection();
   const [files, setFiles] = useState([]);
   const [thresholdHours, setThresholdHours] = useState(6);
+  const [overdueOnly, setOverdueOnly] = useState(() => searchParams.get('overdue') === 'true');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -43,6 +46,20 @@ export default function CourtRoomStatus() {
   }, [lastMovement, load]);
 
   const cutoff = Date.now() - thresholdHours * 3600000;
+  const visibleFiles = overdueOnly
+    ? files.filter((f) => f.lastMovementAt && new Date(f.lastMovementAt).getTime() < cutoff)
+    : files;
+
+  function toggleOverdueOnly(checked) {
+    setOverdueOnly(checked);
+    const next = new URLSearchParams(searchParams);
+    if (checked) {
+      next.set('overdue', 'true');
+    } else {
+      next.delete('overdue');
+    }
+    setSearchParams(next, { replace: true });
+  }
 
   return (
     <div>
@@ -62,6 +79,14 @@ export default function CourtRoomStatus() {
           onChange={(e) => setThresholdHours(Number(e.target.value) || 1)}
         />
         <span>hours</span>
+        <label className="overdue-toggle">
+          <input
+            type="checkbox"
+            checked={overdueOnly}
+            onChange={(e) => toggleOverdueOnly(e.target.checked)}
+          />
+          <span>Show overdue only</span>
+        </label>
       </div>
 
       <div className="panel">
@@ -69,11 +94,15 @@ export default function CourtRoomStatus() {
 
         {!error && loading && <div className="panel-empty">Loading…</div>}
 
-        {!error && !loading && files.length === 0 && (
-          <div className="panel-empty">No files currently in the court room.</div>
+        {!error && !loading && visibleFiles.length === 0 && (
+          <div className="panel-empty">
+            {overdueOnly
+              ? `No files have been in the court room longer than ${thresholdHours}h.`
+              : 'No files currently in the court room.'}
+          </div>
         )}
 
-        {!error && !loading && files.length > 0 && (
+        {!error && !loading && visibleFiles.length > 0 && (
           <table className="movement-table">
             <thead>
               <tr>
@@ -86,7 +115,7 @@ export default function CourtRoomStatus() {
               </tr>
             </thead>
             <tbody>
-              {files.map((f) => {
+              {visibleFiles.map((f) => {
                 const overdue = f.lastMovementAt && new Date(f.lastMovementAt).getTime() < cutoff;
                 return (
                   <tr key={f.fileId} className={overdue ? 'row-overdue' : ''}>

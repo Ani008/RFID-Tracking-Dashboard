@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import PageHeader from '../components/PageHeader.jsx';
 import { DirectionBadge } from '../components/StatusBadge.jsx';
 import { fetchMovements } from '../api/movements.js';
@@ -13,10 +14,11 @@ const GATES = [
 ];
 
 export default function MovementLog() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const { lastMovement } = useConnection();
-  const [gateId, setGateId] = useState('');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  const [gateId, setGateId] = useState(() => searchParams.get('gateId') || '');
+  const [from, setFrom] = useState(() => searchParams.get('from') || '');
+  const [to, setTo] = useState(() => searchParams.get('to') || '');
   const [page, setPage] = useState(1);
   const [result, setResult] = useState({ items: [], total: 0, totalPages: 1 });
   const [loading, setLoading] = useState(true);
@@ -27,8 +29,8 @@ export default function MovementLog() {
     try {
       const params = { page, limit: 20 };
       if (gateId) params.gateId = gateId;
-      if (from) params.from = new Date(from).toISOString();
-      if (to) params.to = new Date(to).toISOString();
+      if (from) params.from = new Date(`${from}T00:00:00`).toISOString();
+      if (to) params.to = new Date(`${to}T23:59:59.999`).toISOString();
       const res = await fetchMovements(params);
       setResult(res);
       setError(null);
@@ -50,6 +52,11 @@ export default function MovementLog() {
   function applyFilters(e) {
     e.preventDefault();
     setPage(1);
+    const next = new URLSearchParams();
+    if (gateId) next.set('gateId', gateId);
+    if (from) next.set('from', from);
+    if (to) next.set('to', to);
+    setSearchParams(next, { replace: true });
   }
 
   return (

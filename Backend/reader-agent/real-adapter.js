@@ -41,6 +41,20 @@
  * comes from which antenna fired, e.g. "antennaMap":{"1":"OUT","2":"IN"}.
  *
  * READER_EVENT_COOLDOWN_MS (default 10000) stops one pass from firing twice.
+ *
+ * ---- ROOM MODE (COURT_ROOM_DOOR by default) ----
+ * The court room is small and its antenna covers the WHOLE room, so a file
+ * sitting on a table is read again and again, with gaps whenever a person or
+ * the file's angle blocks the signal. The "one read = one pass" logic above
+ * would flip that file IN, OUT, IN, OUT. In room mode we instead say:
+ *   - first read of a file that the dashboard does not show in the court room
+ *       -> ONE "IN" event
+ *   - every further read -> ignored (just remembers "last seen")
+ *   - not read for COURT_ROOM_EXIT_AFTER_MINUTES (default 60) -> ONE "OUT"
+ * Settings, in RFID_READERS per reader (both optional):
+ *   "roomMode": true | false          (default: true for COURT_ROOM_DOOR only)
+ *   "roomExitAfterMinutes": 60        (default: COURT_ROOM_EXIT_AFTER_MINUTES or 60)
+ * The shelf room door is not affected.
  */
 import { createSerialTransport, createTcpTransport } from './transport.js';
 import { buildCommand, createFrameParser, parseTagFrame, CID1, CID2 } from './protocol.js';
@@ -62,6 +76,11 @@ const GATE_HOME_LOCATION = {
   SHELF_ROOM_DOOR: 'SHELF_ROOM',
   COURT_ROOM_DOOR: 'COURT_ROOM',
 };
+
+// Room mode: how long a file must go unseen before we declare it OUT.
+const DEFAULT_ROOM_EXIT_MINUTES = parseFloat(process.env.COURT_ROOM_EXIT_AFTER_MINUTES) > 0
+  ? parseFloat(process.env.COURT_ROOM_EXIT_AFTER_MINUTES)
+  : 60;
 
 function loadReaderConfigs() {
   // Multi-reader setups (once the 2nd door's hardware arrives) can be
@@ -132,6 +151,22 @@ function connectReader(cfg, onTagBatch) {
   let closedByUs = false;
   let reconnectTimer = null;
 
+  // ---- Room mode state (see the ROOM MODE note at the top of this file) ----
+  const homeLocation = GATE_HOME_LOCATION[cfg.gateId];
+  const roomMode = (cfg.roomMode ?? (cfg.gateId === 'COURT_ROOM_DOOR')) === true && !!homeLocation;
+  const roomExitMs =
+    (Number(cfg.roomExitAfterMinutes) > 0 ? Number(cfg.roomExitAfterMinutes) : DEFAULT_ROOM_EXIT_MINUTES) * 60000;
+  // Files we currently believe are inside the room: normalized tag -> last time it was read.
+  const roomTags = new Map();
+  let roomCheckTimer = null;
+  let readerConnected = false;
+  // Room-mode database decisions run one after another, so a file that is read
+  // again at the exact moment it times out can never get "OUT" after its new "IN".
+  let roomQueue = Promise.resolve();
+  const enqueueRoomJob = (job) => {
+    roomQueue = roomQueue.then(job).catch((err) => console.error(`${label} room-mode job failed: ${err.message}`));
+  };
+
   function connect() {
     transport =
       cfg.transport === 'tcp'
@@ -145,6 +180,11 @@ function connectReader(cfg, onTagBatch) {
         return;
       }
       console.log(`${label} connected via ${transport.describe()}`);
+      readerConnected = true;
+      // The reader could not see anything while it was disconnected, so that
+      // time must not count as "file not seen". Give every file a fresh timer.
+      const now = Date.now();
+      for (const key of roomTags.keys()) roomTags.set(key, now);
       enableActiveMode();
     });
 
@@ -162,6 +202,7 @@ function connectReader(cfg, onTagBatch) {
     transport.onError((err) => console.error(`${label} transport error: ${err.message}`));
 
     transport.onClose(() => {
+      readerConnected = false;
       if (!closedByUs) {
         console.warn(`${label} disconnected — retrying in 3s`);
         scheduleReconnect();
@@ -236,9 +277,84 @@ function connectReader(cfg, onTagBatch) {
     return file.currentLocation === homeLocation ? 'OUT' : 'IN';
   }
 
+  /**
+   * ROOM MODE: a read means "this file is in the room right now".
+   * Only the FIRST read of a file reports anything, and only if the dashboard
+   * does not already show that file in the room. All later reads just refresh
+   * the "last seen" time that the timer below uses to decide OUT.
+   */
+  function handleRoomRead(tag) {
+    const key = normalizeRfidTag(tag.epc);
+    if (!key) return;
+    const alreadyInside = roomTags.has(key);
+    roomTags.set(key, Date.now()); // set before any await, so repeat reads can't double-fire
+    if (alreadyInside) return;
+
+    enqueueRoomJob(async () => {
+      let handled = false;
+      try {
+        const file = await File.findOne({ rfidTag: key }).select('currentLocation');
+        if (file && file.currentLocation === homeLocation) {
+          handled = true; // dashboard already shows it in this room (e.g. after a restart): nothing to report
+          return;
+        }
+        console.log(`\n======================================================`);
+        console.log(`${label} 🏷️  Tag entered room: ${tag.epc} (ANT=${tag.ant}, RSSI=0x${tag.rssi.toString(16)}) -> ${cfg.gateId}:IN`);
+        console.log(`======================================================\n`);
+        // Unknown tags are filed under UnknownTag by movementService.
+        handled = !!(await triggerMovement(cfg.gateId, 'IN', [tag.epc]));
+      } finally {
+        // Database problem: forget the file so its next read tries again.
+        if (!handled) roomTags.delete(key);
+      }
+    });
+  }
+
+  /** Runs every few seconds: any file not read for roomExitMs is declared OUT, once. */
+  function checkRoomExits() {
+    if (!readerConnected) return; // reader offline = we are blind, not "file left"
+    const now = Date.now();
+    for (const [key, lastSeen] of roomTags.entries()) {
+      if (now - lastSeen <= roomExitMs) continue;
+      enqueueRoomJob(async () => {
+        // Re-check inside the queue: it may have been read again while waiting.
+        const seenAt = roomTags.get(key);
+        if (seenAt === undefined || Date.now() - seenAt <= roomExitMs) return;
+        roomTags.delete(key);
+
+        const file = await File.findOne({ rfidTag: key }).select('currentLocation');
+        // Another door already moved it (e.g. it reached the shelf room): never overwrite that.
+        if (!file || file.currentLocation !== homeLocation) return;
+        console.log(`\n======================================================`);
+        console.log(`${label} 📤 Tag not seen for ${roomExitMs / 60000} min, declaring OUT: ${key} -> ${cfg.gateId}:OUT`);
+        console.log(`======================================================\n`);
+        const recorded = await triggerMovement(cfg.gateId, 'OUT', [key]);
+        // Database problem: keep the file as "already expired" so the next check retries.
+        if (!recorded && !roomTags.has(key)) roomTags.set(key, Date.now() - roomExitMs - 1);
+      });
+    }
+  }
+
+  function startRoomMode() {
+    console.log(`${label} ROOM MODE on: one IN per file, OUT only after ${roomExitMs / 60000} min unseen`);
+    // After a server restart, files the dashboard already shows in the room get a
+    // fresh timer, so they still time out if they left while we were down.
+    enqueueRoomJob(async () => {
+      const files = await File.find({ currentLocation: homeLocation, rfidTag: { $type: 'string', $gt: '' } }).select('rfidTag');
+      const now = Date.now();
+      for (const f of files) {
+        const key = normalizeRfidTag(f.rfidTag);
+        if (key && !roomTags.has(key)) roomTags.set(key, now);
+      }
+    });
+    roomCheckTimer = setInterval(checkRoomExits, Math.min(30000, Math.max(250, roomExitMs / 4)));
+  }
+
   function handleFrame(frame) {
     const tag = parseTagFrame(frame);
     if (!tag) return; // command ack / inventory-summary frame, not a tag read
+
+    if (roomMode) return handleRoomRead(tag);
 
     const now = Date.now();
     const epc = tag.epc;
@@ -278,8 +394,10 @@ function connectReader(cfg, onTagBatch) {
         timestamp: new Date().toISOString(),
       });
       console.log(`${label} batch processed (${direction}): ${result.matchedCount} matched, ${result.unknownCount} unknown`);
+      return result;
     } catch (err) {
       console.error(`${label} onTagBatch failed: ${err.message}`);
+      return null;
     }
   }
 
@@ -291,6 +409,7 @@ function connectReader(cfg, onTagBatch) {
     }, 3000);
   }
 
+  if (roomMode) startRoomMode();
   connect();
 
   return {
@@ -299,6 +418,7 @@ function connectReader(cfg, onTagBatch) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (inventoryTimer) clearInterval(inventoryTimer);
       if (presenceCheckTimer) clearInterval(presenceCheckTimer);
+      if (roomCheckTimer) clearInterval(roomCheckTimer);
       transport?.close();
     },
   };

@@ -1,5 +1,6 @@
 .threshold-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin-bottom: 18px;
@@ -7,7 +8,23 @@
   color: var(--text-muted);
 }
 
-.threshold-bar input {
+.overdue-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.overdue-toggle input {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+}
+
+.threshold-bar input[type='number'] {
   width: 60px;
   padding: 7px 10px;
   border: 1px solid var(--border);
@@ -37,8 +54,12 @@
     gap: 8px;
   }
 
-  .threshold-bar input {
+  .threshold-bar input[type='number'] {
     width: 100%;
     max-width: 120px;
+  }
+
+  .overdue-toggle {
+    margin-left: 0;
   }
 }
